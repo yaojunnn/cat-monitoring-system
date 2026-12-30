@@ -33,8 +33,23 @@ test('a cat needs a name and a valid status', async () => {
 
 test('two cats can both leave the microchip ID blank', async () => {
   const { token } = await api.newUser();
-  await api.newCat(token, { name: 'One', microchipId: '' });
-  await api.newCat(token, { name: 'Two', microchipId: '' });
+  // The website sends '' and the phone app sends null
+  for (const blank of ['', null]) {
+    const one = await api.newCat(token, { name: 'One', microchipId: blank });
+    const two = await api.newCat(token, { name: 'Two', microchipId: blank });
+    for (const cat of [one, two]) {
+      const res = await api.call('PUT', `/api/cats/${cat._id}`, { token, body: { age: 3, microchipId: blank } });
+      assert.equal(res.status, 200);
+      assert.equal(res.body.age, 3);
+    }
+  }
+});
+
+test('a microchip ID can be removed', async () => {
+  const { token } = await api.newUser();
+  const cat = await api.newCat(token, { microchipId: 'CHIP-1' });
+  const res = await api.call('PUT', `/api/cats/${cat._id}`, { token, body: { microchipId: null } });
+  assert.equal(res.body.microchipId, undefined);
 });
 
 test("a user cannot list, view, edit or delete another user's cat", async () => {

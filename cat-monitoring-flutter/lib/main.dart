@@ -821,7 +821,7 @@ class AppState extends ChangeNotifier {
     try {
       final h = await ApiService.fetchHistory(cat.id);
       history[cat.id] = h;
-      if (h.isNotEmpty) latest[cat.id] = h.first; // server returns newest-first
+      if (h.isNotEmpty) latest[cat.id] = h.last; // server returns oldest first
       notifyListeners();
     } catch (_) {}
   }
@@ -833,13 +833,14 @@ class AppState extends ChangeNotifier {
       final uri = token != null
           ? Uri.parse('$kWsUrl?token=$token')
           : Uri.parse(kWsUrl);
-      _channel = WebSocketChannel.connect(uri);
-      _channel!.stream.listen(
+      final channel = WebSocketChannel.connect(uri);
+      _channel = channel;
+      channel.stream.listen(
         (data) {
           try { _handleWsMessage(jsonDecode(data as String)); } catch (_) {}
         },
-        onDone: _onWsClose,
-        onError: (_) => _onWsClose(),
+        onDone: () => _onWsClose(channel),
+        onError: (_) => _onWsClose(channel),
       );
       // Successful connection — reset backoff
       _reconnectAttempts = 0;
@@ -855,7 +856,8 @@ class AppState extends ChangeNotifier {
     }
   }
 
-  void _onWsClose() {
+  void _onWsClose(WebSocketChannel channel) {
+    if (channel != _channel) return; // closed on purpose by logging out, so do not reconnect
     connected = false;
     notifyListeners();
     _scheduleReconnect();
@@ -879,8 +881,8 @@ class AppState extends ChangeNotifier {
         if (h.isNotEmpty) {
           final current = latest[cat.id];
           // Only overwrite if DB has newer data than what WebSocket already gave us
-          if (current == null || h.first.timestamp.isAfter(current.timestamp)) {
-            latest[cat.id] = h.first;
+          if (current == null || h.last.timestamp.isAfter(current.timestamp)) {
+            latest[cat.id] = h.last;
             notifyListeners();
           }
         }
@@ -902,7 +904,8 @@ class AppState extends ChangeNotifier {
         final catId = msg['catId'] as String;
         final point = MonitoringPoint.fromJson(msg['data']);
         latest[catId] = point;
-        history[catId] = <MonitoringPoint>[...(history[catId] ?? []), point].take(50).toList();
+        final points = <MonitoringPoint>[...(history[catId] ?? []), point];
+        history[catId] = points.sublist(points.length > 50 ? points.length - 50 : 0); // keep the newest 50
         cats = cats.map((c) => c.id == catId
             ? Cat(id: c.id, name: c.name, breed: c.breed, age: c.age,
                   status: c.status, lastSeen: DateTime.now(),
@@ -1022,10 +1025,21 @@ class AppState extends ChangeNotifier {
     notifyListeners();
   }
 
+  bool _disposed = false;
+
+  // Requests that finish after the app closes must not update it
+  @override
+  void notifyListeners() {
+    if (!_disposed) super.notifyListeners();
+  }
+
   @override
   void dispose() {
+    _disposed = true;
     _reconnectTimer?.cancel();
+    _pollTimer?.cancel();
     _channel?.sink.close();
+    _channel = null;
     super.dispose();
   }
 }
@@ -1190,6 +1204,8 @@ class CatMonitorApp extends StatefulWidget {
 
 class _CatMonitorAppState extends State<CatMonitorApp> with WidgetsBindingObserver {
   final _state = AppState();
+  final _navigatorKey = GlobalKey<NavigatorState>();
+  final _mainKey = GlobalKey<_MainScreenState>();
   bool _authLoaded = false;
   bool _loggedIn = false;
 
@@ -1216,7 +1232,7 @@ class _CatMonitorAppState extends State<CatMonitorApp> with WidgetsBindingObserv
     });
     if (_loggedIn) {
       _state.init().then((_) {
-        if (_state.cats.isEmpty && mounted) _showOnboarding(context);
+        if (_state.cats.isEmpty && mounted) _showOnboarding();
       });
     }
   }
@@ -1224,17 +1240,20 @@ class _CatMonitorAppState extends State<CatMonitorApp> with WidgetsBindingObserv
   void _onLogin() {
     setState(() => _loggedIn = true);
     _state.init().then((_) {
-      if (_state.cats.isEmpty && mounted) _showOnboarding(context);
+      if (_state.cats.isEmpty && mounted) _showOnboarding();
     });
   }
 
-  void _showOnboarding(BuildContext ctx) {
+  void _showOnboarding() {
+    // This widget sits above MaterialApp, so the dialog has to use the navigator's context
+    final ctx = _navigatorKey.currentContext;
+    if (ctx == null || !_loggedIn) return;
     showDialog(
       context: ctx,
       barrierDismissible: true,
       builder: (_) => _OnboardingDialog(
-        onGoToCats: () { Navigator.pop(ctx); },
-        onGoToCameras: () { Navigator.pop(ctx); },
+        onGoToCats: () => _mainKey.currentState?.openTab(2),
+        onGoToCameras: () => _mainKey.currentState?.openTab(4),
       ),
     );
   }
@@ -1257,6 +1276,7 @@ class _CatMonitorAppState extends State<CatMonitorApp> with WidgetsBindingObserv
     return ListenableBuilder(
       listenable: _state,
       builder: (context, _) => MaterialApp(
+        navigatorKey: _navigatorKey,
         title: 'CatMon',
         theme: _theme,
         debugShowCheckedModeBanner: false,
@@ -1266,7 +1286,7 @@ class _CatMonitorAppState extends State<CatMonitorApp> with WidgetsBindingObserv
                 ? LoginScreen(onLogin: _onLogin)
                 : _state.loading
                     ? const _LoadingScreen()
-                    : MainScreen(state: _state, onLogout: _onLogout),
+                    : MainScreen(key: _mainKey, state: _state, onLogout: _onLogout),
       ),
     );
   }
@@ -1716,6 +1736,8 @@ class _MainScreenState extends State<MainScreen> {
   Map<String, dynamic> _user = AuthService.user ?? {};
   AppState get s => widget.state;
 
+  void openTab(int index) => setState(() => _tabIndex = index);
+
   @override
   void initState() {
     super.initState();
@@ -2028,7 +2050,7 @@ class _AllCatsDashboard extends StatelessWidget {
           physics: const NeverScrollableScrollPhysics(),
           gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
             crossAxisCount: 2,
-            childAspectRatio: 1.6,
+            mainAxisExtent: 150, // a height based on the width cut off the last line on phones
             crossAxisSpacing: 14,
             mainAxisSpacing: 14,
           ),
@@ -3412,9 +3434,9 @@ class _AlertCard extends StatelessWidget {
           Text(alert.message,
               style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w500)),
           const SizedBox(height: 6),
-          Row(children: [
+          Wrap(spacing: 8, runSpacing: 6, crossAxisAlignment: WrapCrossAlignment.center, children: [
             if (alert.catName != null)
-              Text('🐱 ${alert.catName}  ',
+              Text('🐱 ${alert.catName}',
                   style: const TextStyle(color: kTextMuted, fontSize: 11)),
             Container(
               padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
@@ -3427,14 +3449,11 @@ class _AlertCard extends StatelessWidget {
                   style: TextStyle(
                       color: color, fontSize: 10, fontWeight: FontWeight.bold)),
             ),
-            const SizedBox(width: 6),
             Text(timeAgo(alert.createdAt),
                 style: const TextStyle(color: kTextMuted, fontSize: 11)),
-            const Spacer(),
             _StatusBadge(alert.severity),
             // View Clip button
-            if (alert.clipPath != null) ...[
-              const SizedBox(width: 8),
+            if (alert.clipPath != null)
               GestureDetector(
                 onTap: () async {
                   final messenger = ScaffoldMessenger.of(context);
@@ -3457,9 +3476,7 @@ class _AlertCard extends StatelessWidget {
                       style: TextStyle(color: kPrimary, fontSize: 10, fontWeight: FontWeight.bold)),
                 ),
               ),
-            ],
-            if (!resolved && onResolve != null) ...[
-              const SizedBox(width: 8),
+            if (!resolved && onResolve != null)
               GestureDetector(
                 onTap: onResolve,
                 child: Container(
@@ -3473,8 +3490,7 @@ class _AlertCard extends StatelessWidget {
                       style: TextStyle(color: Color(0xFF10B981), fontSize: 11, fontWeight: FontWeight.bold)),
                 ),
               ),
-            ],
-          ]),        // Row (severity/resolve row)
+          ]),        // Wrap (severity/resolve row)
         ]),          // Column
                 ),   // inner Container (padding + color)
               ),     // Expanded

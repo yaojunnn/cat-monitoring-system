@@ -1220,6 +1220,7 @@ app.post('/api/cats', async (req, res) => {
     const body = { ...req.body, userId: req.user.id };
     // Strip empty strings so sparse unique indexes (microchipId) don't conflict
     Object.keys(body).forEach((k) => { if (body[k] === '') delete body[k]; });
+    if (!body.microchipId) delete body.microchipId; // the phone app sends null, which also counts as a duplicate
     const cat = await Cat.create(body);
     broadcastToUser(req.user.id, { type: 'cat_added', cat, timestamp: new Date() });
     res.status(201).json(cat);
@@ -1252,9 +1253,15 @@ app.get('/api/cats/:id', async (req, res) => {
 
 app.put('/api/cats/:id', async (req, res) => {
   try {
+    const fields = editableFields(req.body);
+    const update = { $set: fields };
+    if ('microchipId' in fields && !fields.microchipId) {
+      delete fields.microchipId;
+      update.$unset = { microchipId: 1 }; // a stored blank would clash with other cats without a chip
+    }
     const cat = await Cat.findOneAndUpdate(
       { _id: req.params.id, userId: req.user.id },
-      { $set: editableFields(req.body) },
+      update,
       { new: true }
     );
     if (!cat) return res.status(404).json({ error: 'Cat not found' });

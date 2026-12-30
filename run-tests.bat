@@ -25,6 +25,13 @@ call npm test
 if errorlevel 1 set RESULT=1
 popd
 
+echo.
+echo === Flutter tests ===
+pushd cat-monitoring-flutter
+call flutter test
+if errorlevel 1 set RESULT=1
+popd
+
 docker compose -f docker-compose.test.yml down
 echo.
 if %RESULT%==0 (echo ALL TESTS PASSED) else (echo SOME TESTS FAILED - see above)

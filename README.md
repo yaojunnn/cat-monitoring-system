@@ -118,7 +118,7 @@ flutter run                 # or install CatMon.apk directly on Android
 
 ## Testing
 
-Needs Docker Desktop running, Google Chrome, and `npm install` done in the backend and frontend folders.
+Needs Docker Desktop running, Google Chrome, Flutter, and `npm install` done in the backend and frontend folders.
 
 ```bash
 run-tests.bat               # everything (Windows)
@@ -132,6 +132,7 @@ docker compose -f docker-compose.test.yml up -d --wait    # throwaway test datab
 cd cat-monitoring-backend && npm test                     # API tests
 cd e2e && npm install && npm test                         # browser tests (Playwright)
 cd e2e && npm run test:ui                                 # watch the browser tests run
+cd cat-monitoring-flutter && flutter test                 # phone app tests, no phone needed
 
 docker compose -f docker-compose.test.yml down            # stop the test database
 ```
