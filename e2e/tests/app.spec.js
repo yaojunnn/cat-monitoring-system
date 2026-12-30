@@ -67,6 +67,21 @@ test('a new alert appears live and can be resolved', async ({ app, account }) =>
   await expect(page.locator('.nav-badge')).toHaveCount(0);
 });
 
+test('View Clip opens the clip without exposing the login', async ({ app, account }) => {
+  const { page } = app;
+  const cat = await account.post('/api/cats', { name: 'Mochi', breed: 'Persian' });
+  await account.post('/api/alerts/demo', { catId: cat._id, clipFile: 'missing.mp4' });
+  await app.open({ tab: 'Alerts' });
+
+  const [tab] = await Promise.all([
+    page.waitForEvent('popup'),
+    page.getByRole('button', { name: 'View Clip' }).click(),
+  ]);
+  // The test server has no video, so "not found" (not "no token") proves the link was accepted.
+  await expect(tab.locator('body')).toContainText('Clip file not found');
+  expect(tab.url()).not.toContain(account.token);
+});
+
 test('every page opens without crashing', async ({ app, account }) => {
   const { page } = app;
   const errors = [];

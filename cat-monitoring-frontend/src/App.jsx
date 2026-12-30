@@ -24,6 +24,18 @@ const WS_URL = process.env.REACT_APP_WS_URL || 'ws://localhost:5000';
 // Otherwise             → use sessionStorage (cleared when tab/browser closes)
 
 function _isRemembered() { return !!localStorage.getItem('cm_remember'); }
+// Opens an alert clip in a new tab. The tab is opened first so popup blockers allow it.
+async function openClip(alertId) {
+  const tab = window.open('', '_blank');
+  try {
+    const { data } = await axios.post(`${API}/api/alerts/${alertId}/clip-link`);
+    if (tab) tab.location.href = `${API}${data.path}`;
+  } catch {
+    if (tab) tab.close();
+    window.alert('Could not open this clip.');
+  }
+}
+
 function getToken() { return _isRemembered() ? localStorage.getItem('cm_token') : sessionStorage.getItem('cm_token'); }
 function setToken(t, remember) {
   if (remember) {
@@ -2463,11 +2475,10 @@ function AlertsPanel({ alerts, cats = [], onResolve }) {
           </div>
           <div style={{ display:'flex', flexDirection:'column', gap:6, flexShrink:0 }}>
             {alert.clipPath && (
-              <a href={`${API}/api/alerts/${alert._id}/clip`} target="_blank" rel="noreferrer"
-                className="btn-secondary"
-                style={{ fontSize:11, padding:'4px 10px', display:'flex', alignItems:'center', gap:4, textDecoration:'none' }}>
+              <button className="btn-secondary" onClick={() => openClip(alert._id)}
+                style={{ fontSize:11, padding:'4px 10px', display:'flex', alignItems:'center', gap:4 }}>
                 <Video size={11} /> View Clip
-              </a>
+              </button>
             )}
             {!isViewer(alert.catId) && (
               <button className="btn-resolve" onClick={() => onResolve(alert._id)}>Resolve</button>

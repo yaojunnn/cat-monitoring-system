@@ -1133,6 +1133,27 @@ function broadcastToCat(catId, userId, data) {
   });
 }
 
+// ==================== CLIP LINKS ====================
+// A browser tab cannot send the login header, so apps ask for a short-lived link that opens
+// one clip. It has its own secret, so a clip link can never be used to log in.
+const CLIP_LINK_SECRET = `${JWT_SECRET}:clip-link`;
+
+function sendClip(res, alert) {
+  const file = alert?.clipPath && path.join(CLIPS_DIR, path.basename(alert.clipPath));
+  if (!file || !fs.existsSync(file)) return res.status(404).json({ error: 'Clip file not found' });
+  res.sendFile(file);
+}
+
+// Must stay above the login check below: the link itself is the permission.
+app.get('/api/clips/:key', async (req, res) => {
+  let alertId;
+  try { ({ alertId } = jwt.verify(req.params.key, CLIP_LINK_SECRET)); }
+  catch { return res.status(401).json({ error: 'This clip link has expired. Open it again from the app.' }); }
+  try {
+    sendClip(res, await Alert.findById(alertId));
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
 // ==================== PROTECT ALL /api/* EXCEPT /api/auth/* ====================
 
 const DETECTOR_TOKEN = process.env.DETECTOR_TOKEN || '';
@@ -1377,9 +1398,19 @@ app.get('/api/alerts/:alertId/clip', authMiddleware, async (req, res) => {
     if (!alert?.clipPath || !(await canAccessCat(alert.catId, req.user.id)).access) {
       return res.status(404).json({ error: 'No clip for this alert' });
     }
-    const file = path.join(CLIPS_DIR, path.basename(alert.clipPath));
-    if (!fs.existsSync(file)) return res.status(404).json({ error: 'Clip file not found' });
-    res.sendFile(file);
+    sendClip(res, alert);
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
+// Get a link to a clip that works for 5 minutes without logging in
+app.post('/api/alerts/:alertId/clip-link', async (req, res) => {
+  try {
+    const alert = await Alert.findById(req.params.alertId);
+    if (!alert?.clipPath || !(await canAccessCat(alert.catId, req.user.id)).access) {
+      return res.status(404).json({ error: 'No clip for this alert' });
+    }
+    const key = jwt.sign({ alertId: alert._id.toString() }, CLIP_LINK_SECRET, { expiresIn: '5m' });
+    res.json({ path: `/api/clips/${key}` });
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
 
@@ -1757,7 +1788,11 @@ app.get('/api/live-cameras', async (req, res) => {
     const ownIds = new Set(ownCameras.map((c) => c._id.toString()));
     const sharedResult = sharedCameras
       .filter((c) => !ownIds.has(c._id.toString()))
-      .map((c) => ({ ...c.toObject(), _role: 'viewer' }));
+      .map((c) => {
+        // The source can contain the camera's address and password, so viewers never get it
+        const { source, ...camera } = c.toObject();
+        return { ...camera, _role: 'viewer' };
+      });
 
     res.json([...ownResult, ...sharedResult]);
   } catch (err) {

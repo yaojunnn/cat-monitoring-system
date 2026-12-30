@@ -3,7 +3,8 @@ const { test, before, after } = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
-const { startServer, DETECTOR_TOKEN } = require('./helpers/isolated-server');
+const jwt = require('jsonwebtoken');
+const { startServer, DETECTOR_TOKEN, JWT_SECRET } = require('./helpers/isolated-server');
 const { createApi } = require('./helpers/api');
 
 let server, api, owner, stranger, cat, camera;
@@ -120,6 +121,31 @@ test('clips are private and cannot point outside the clips folder', async () => 
   fs.writeFileSync(path.join(server.dir, 'clips', 'test.mp4'), 'clip');
   assert.equal((await api.call('GET', `/api/alerts/${clip._id}/clip`, { token: owner.token })).status, 200);
   await denied(api.call('GET', `/api/alerts/${clip._id}/clip`, { token: stranger.token }));
+
+  // A clip link opens that clip without a login, but is not a login itself.
+  await denied(api.call('POST', `/api/alerts/${clip._id}/clip-link`, { token: stranger.token }));
+  const link = await api.ok(api.call('POST', `/api/alerts/${clip._id}/clip-link`, { token: owner.token }));
+  assert.equal((await api.call('GET', link.path)).status, 200);
+  assert.equal((await api.call('GET', `/api/clips/${owner.token}`)).status, 401);
+  assert.equal((await api.call('GET', '/api/cats', { token: link.path.split('/').pop() })).status, 401);
+  const expired = jwt.sign({ alertId: clip._id }, `${JWT_SECRET}:clip-link`, { expiresIn: -1 });
+  assert.equal((await api.call('GET', `/api/clips/${expired}`)).status, 401);
+});
+
+test("a viewer sees a shared camera but not its address or password", async () => {
+  const viewer = await api.newUser('viewer');
+  const shared = await api.newCat(owner.token, { name: 'Shared' });
+  const source = 'rtsp://user:pass@camera.invalid/stream1';
+  await api.ok(api.call('POST', '/api/cameras', { token: owner.token,
+    body: { name: 'Porch', source, catMappings: [{ trackId: 1, catId: shared._id }] } }));
+  const { token: code } = await api.ok(api.call('POST', '/api/share', { token: owner.token, body: { catId: shared._id } }));
+  await api.ok(api.call('POST', '/api/share/accept', { token: viewer.token, body: { token: code } }));
+
+  const seen = await api.ok(api.call('GET', '/api/live-cameras', { token: viewer.token }));
+  assert.deepEqual(seen.map((c) => [c.name, c._role]), [['Porch', 'viewer']]);
+  assert.ok(!JSON.stringify(seen).includes('camera.invalid'));
+  const own = await api.ok(api.call('GET', '/api/live-cameras', { token: owner.token }));
+  assert.ok(own.some((c) => c.source === source));
 });
 
 // The camera manager logs in as the owner, or uses the detector token.

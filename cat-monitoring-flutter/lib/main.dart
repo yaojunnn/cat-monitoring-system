@@ -629,6 +629,13 @@ class ApiService {
     return list.map((j) => CatAlert.fromJson(j)).toList();
   }
 
+  // A short-lived link to an alert clip, which the phone's browser can open without a login
+  static Future<Uri> getClipLink(String alertId) async {
+    final r = await _client.post(Uri.parse('$kApiBase/api/alerts/$alertId/clip-link'), headers: _headers);
+    if (r.statusCode != 200) throw Exception('Clip not available');
+    return Uri.parse('$kApiBase${jsonDecode(r.body)['path']}');
+  }
+
   static Future<void> resolveAlert(String alertId) async {
     await _client.post(Uri.parse('$kApiBase/api/alerts/$alertId/resolve'), headers: _headers);
   }
@@ -3430,8 +3437,14 @@ class _AlertCard extends StatelessWidget {
               const SizedBox(width: 8),
               GestureDetector(
                 onTap: () async {
-                  final url = Uri.parse('$kApiBase/api/alerts/${alert.id}/clip');
-                  await launchUrl(url, mode: LaunchMode.externalApplication);
+                  final messenger = ScaffoldMessenger.of(context);
+                  try {
+                    final url = await ApiService.getClipLink(alert.id);
+                    await launchUrl(url, mode: LaunchMode.externalApplication);
+                  } catch (_) {
+                    messenger.showSnackBar(
+                        const SnackBar(content: Text('Could not open this clip.')));
+                  }
                 },
                 child: Container(
                   padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
