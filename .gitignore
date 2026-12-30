@@ -42,6 +42,10 @@ cat-monitoring-flutter/*.iml
 cat-monitoring-frontend/build/
 cat-monitoring-frontend/.env
 
+# ── Browser test output ───────────────────────────────────────────────────────
+e2e/test-results/
+e2e/playwright-report/
+
 # ── IDE settings ──────────────────────────────────────────────────────────────
 .vscode/
 .idea/

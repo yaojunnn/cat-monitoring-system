@@ -670,7 +670,7 @@ app.post('/api/share', authMiddleware, async (req, res) => {
 app.post('/api/share/accept', authMiddleware, async (req, res) => {
   try {
     const { token } = req.body;
-    if (!token) return res.status(400).json({ error: 'token required' });
+    if (!token || typeof token !== 'string') return res.status(400).json({ error: 'token required' });
     const share = await Share.findOne({ token });
     if (!share) return res.status(404).json({ error: 'Invalid or expired share token' });
     if (share.ownerId.toString() === req.user.id) return res.status(400).json({ error: 'You already own this cat' });
@@ -1183,6 +1183,18 @@ app.post('/api/cats', async (req, res) => {
   }
 });
 
+// Cats that have a reference photo. Must stay above /api/cats/:id, which would catch it.
+app.get('/api/cats/with-photos', async (req, res) => {
+  try {
+    const cats = await Cat.find({ userId: req.user.id, referencePhoto: { $exists: true, $ne: null } })
+      .select('name breed referencePhoto referencePhotoType')
+      .sort({ createdAt: -1 });
+    res.json(cats);
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
 app.get('/api/cats/:id', async (req, res) => {
   try {
     const cat = await Cat.findOne({ _id: req.params.id, userId: req.user.id });
@@ -1197,7 +1209,7 @@ app.put('/api/cats/:id', async (req, res) => {
   try {
     const cat = await Cat.findOneAndUpdate(
       { _id: req.params.id, userId: req.user.id },
-      req.body,
+      { $set: editableFields(req.body) },
       { new: true }
     );
     if (!cat) return res.status(404).json({ error: 'Cat not found' });
@@ -1237,21 +1249,9 @@ app.put('/api/cats/:id/photo', async (req, res) => {
   }
 });
 
-// Get cats list — exclude large photo field by default
-app.get('/api/cats/with-photos', async (req, res) => {
-  try {
-    const cats = await Cat.find({ userId: req.user.id, referencePhoto: { $exists: true, $ne: null } })
-      .select('name breed referencePhoto referencePhotoType')
-      .sort({ createdAt: -1 });
-    res.json(cats);
-  } catch (err) {
-    res.status(500).json({ error: err.message });
-  }
-});
-
 // --- Monitoring Data ---
 
-app.get('/api/monitoring/:catId', async (req, res) => {
+app.get('/api/monitoring/:catId', requireCatAccess, async (req, res) => {
   try {
     const limit = parseInt(req.query.limit) || 100;
     const data = await MonitoringData.find({ catId: req.params.catId })
@@ -1276,6 +1276,7 @@ app.delete('/api/monitoring/:catId', async (req, res) => {
 
 app.post('/api/monitoring', async (req, res) => {
   try {
+    if (!(await canWriteCat(req.user, req.body.catId))) return res.status(404).json({ error: 'Cat not found' });
     const behaviorAnalysis = analyzeBehavior(req.body);
     const alertLevel = determineAlertLevel(req.body, behaviorAnalysis);
 
@@ -1303,6 +1304,8 @@ app.post('/api/alerts', async (req, res) => {
     if (!catId || !alertType || !message) {
       return res.status(400).json({ error: 'catId, alertType and message are required' });
     }
+
+    if (!(await canWriteCat(req.user, catId))) return res.status(404).json({ error: 'Cat not found' });
 
     // Map Python alert types to backend severity
     const severityMap = {
@@ -1340,7 +1343,7 @@ app.get('/api/alerts', async (req, res) => {
   }
 });
 
-app.get('/api/alerts/:catId', async (req, res) => {
+app.get('/api/alerts/:catId', requireCatAccess, async (req, res) => {
   try {
     const alerts = await Alert.find({ catId: req.params.catId }).sort({ createdAt: -1 });
     res.json(alerts);
@@ -1358,9 +1361,9 @@ app.post('/api/alerts/demo', authMiddleware, async (req, res) => {
     const alertDoc = await Alert.create({
       catId,
       type:     type     || 'abnormal_behavior',
-      severity: severity || 'critical',
+      severity: !severity || severity === 'critical' ? 'high' : severity, // alerts have no 'critical' level
       message:  message  || `${cat.name} — Cat fighting detected (demo)`,
-      clipPath: clipFile  || null,
+      clipPath: clipFile ? path.basename(String(clipFile)) : null,
     });
     broadcastToUser(req.user.id, { type: 'alert', alert: alertDoc.toObject(), timestamp: new Date() });
     res.status(201).json(alertDoc);
@@ -1371,8 +1374,10 @@ app.post('/api/alerts/demo', authMiddleware, async (req, res) => {
 app.get('/api/alerts/:alertId/clip', authMiddleware, async (req, res) => {
   try {
     const alert = await Alert.findById(req.params.alertId);
-    if (!alert?.clipPath) return res.status(404).json({ error: 'No clip for this alert' });
-    const file = path.join(CLIPS_DIR, alert.clipPath);
+    if (!alert?.clipPath || !(await canAccessCat(alert.catId, req.user.id)).access) {
+      return res.status(404).json({ error: 'No clip for this alert' });
+    }
+    const file = path.join(CLIPS_DIR, path.basename(alert.clipPath));
     if (!fs.existsSync(file)) return res.status(404).json({ error: 'Clip file not found' });
     res.sendFile(file);
   } catch (err) { res.status(500).json({ error: err.message }); }
@@ -1439,6 +1444,42 @@ app.post('/api/alerts/:alertId/resolve', async (req, res) => {
   }
 });
 
+// Owners and accepted viewers may read a cat's data. The detector token may read any cat.
+async function requireCatAccess(req, res, next) {
+  try {
+    if (req.user.isDetector || (await canAccessCat(req.params.catId, req.user.id)).access) return next();
+    res.status(404).json({ error: 'Cat not found' });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+}
+
+// Only the owner (or the detector) may add data to a cat; viewers are read-only.
+async function canWriteCat(user, catId) {
+  if (user.isDetector) return true;
+  return !!catId && (await canAccessCat(catId, user.id)).role === 'owner';
+}
+
+// Limits a camera lookup to the user's own cameras. The detector may use any camera.
+function cameraFilter(user, cameraId) {
+  return user.isDetector ? { _id: cameraId } : { _id: cameraId, userId: user.id };
+}
+
+// Fields a user may change: never the owner or id, and no MongoDB operators or paths.
+function editableFields(body) {
+  return Object.fromEntries(Object.entries(body)
+    .filter(([key]) => !['userId', '_id'].includes(key) && !/[$.]/.test(key)));
+}
+
+// True if every cat in the mappings belongs to the user or was already on the camera.
+async function canMapCats(userId, mappings, existing = []) {
+  if (!mappings) return true;
+  const idOf = (m) => String(m?.catId?._id || m?.catId);
+  const known = new Set(existing.map(idOf));
+  const added = [...new Set([].concat(mappings).map(idOf))].filter((id) => !known.has(id));
+  return (await Cat.countDocuments({ _id: { $in: added }, userId })) === added.length;
+}
+
 // Helper — returns true if userId owns the cat OR has an accepted share for it
 async function canAccessCat(catId, userId) {
   const owned = await Cat.findOne({ _id: catId, userId });
@@ -1450,7 +1491,7 @@ async function canAccessCat(catId, userId) {
 
 // --- Stats & Analytics ---
 
-app.get('/api/stats/:catId', async (req, res) => {
+app.get('/api/stats/:catId', requireCatAccess, async (req, res) => {
   try {
     const catId = new mongoose.Types.ObjectId(req.params.catId);
 
@@ -1484,7 +1525,7 @@ app.get('/api/stats/:catId', async (req, res) => {
 });
 
 // History with time filter
-app.get('/api/history/:catId', async (req, res) => {
+app.get('/api/history/:catId', requireCatAccess, async (req, res) => {
   try {
     const hours = parseInt(req.query.hours) || 24;
     const since = new Date(Date.now() - hours * 60 * 60 * 1000);
@@ -1502,7 +1543,7 @@ app.get('/api/history/:catId', async (req, res) => {
 
 // --- Reports ---
 
-app.get('/api/report/:catId', async (req, res) => {
+app.get('/api/report/:catId', requireCatAccess, async (req, res) => {
   try {
     const { period = 'weekly', startDate, endDate } = req.query;
     let since, until;
@@ -1580,7 +1621,7 @@ app.get('/api/report/:catId', async (req, res) => {
 
 // --- Activity Trends (current period vs previous period) ---
 
-app.get('/api/trends/:catId', async (req, res) => {
+app.get('/api/trends/:catId', requireCatAccess, async (req, res) => {
   try {
     const days = Math.min(parseInt(req.query.days) || 7, 90);
     const now          = new Date();
@@ -1814,6 +1855,7 @@ app.post('/api/cameras', async (req, res) => {
         return res.status(400).json({ error: `Camera source "${source}" is already used by "${existing.name}". Each camera source must be unique.` });
       }
     }
+    if (!(await canMapCats(req.user.id, req.body.catMappings))) return res.status(403).json({ error: 'You can only map your own cats' });
     const camera = await Camera.create({ ...req.body, userId: req.user.id });
     await go2rtcAddStream(camera._id, camera.source); // register in go2rtc
     res.status(201).json(camera);
@@ -1835,9 +1877,15 @@ app.put('/api/cameras/:id', async (req, res) => {
         return res.status(400).json({ error: `Camera source "${source}" is already used by "${existing.name}". Each camera source must be unique.` });
       }
     }
+    const current = await Camera.findOne({ _id: req.params.id, userId: req.user.id });
+    if (!current) return res.status(404).json({ error: 'Camera not found' });
+    const changes = editableFields(req.body);
+    if (!(await canMapCats(req.user.id, changes.catMappings, current.catMappings))) {
+      return res.status(403).json({ error: 'You can only map your own cats' });
+    }
     const camera = await Camera.findOneAndUpdate(
       { _id: req.params.id, userId: req.user.id },
-      req.body,
+      { $set: changes },
       { new: true }
     ).populate('catMappings.catId', 'name breed');
     if (!camera) return res.status(404).json({ error: 'Camera not found' });
@@ -1859,10 +1907,10 @@ app.delete('/api/cameras/:id', async (req, res) => {
   }
 });
 
-// Get camera mappings for the Python detector (no auth — uses cameraId as identifier)
+// Get camera mappings for the Python detector (camera owner or detector token)
 app.get('/api/cameras/:id/mappings', async (req, res) => {
   try {
-    const camera = await Camera.findById(req.params.id)
+    const camera = await Camera.findOne(cameraFilter(req.user, req.params.id))
       .populate('catMappings.catId', 'name');
     if (!camera) return res.status(404).json({ error: 'Camera not found' });
     res.json({ cameraId: camera._id, name: camera.name, catMappings: camera.catMappings });
@@ -1876,8 +1924,11 @@ app.post('/api/cameras/:id/mappings', async (req, res) => {
   try {
     const { trackId, catId } = req.body;
     if (!trackId || !catId) return res.status(400).json({ error: 'trackId and catId required' });
-    const camera = await Camera.findById(req.params.id);
+    const camera = await Camera.findOne(cameraFilter(req.user, req.params.id));
     if (!camera) return res.status(404).json({ error: 'Camera not found' });
+    if (!(await canMapCats(camera.userId, [{ catId }], camera.catMappings))) {
+      return res.status(403).json({ error: "Only the camera owner's cats can be mapped" });
+    }
     // Remove any existing mapping for this catId, then add new one
     camera.catMappings = camera.catMappings.filter(
       (m) => m.catId.toString() !== catId.toString()
@@ -1895,7 +1946,7 @@ app.post('/api/cameras/:id/mappings', async (req, res) => {
 app.post('/api/unmapped-track', async (req, res) => {
   try {
     const { cameraId, cameraName, trackId } = req.body;
-    const camera = await Camera.findById(cameraId).select('userId');
+    const camera = await Camera.findOne(cameraFilter(req.user, cameraId)).select('userId');
     if (!camera) return res.json({ ok: false });
     broadcastToUser(camera.userId, { type: 'unmapped_track', cameraId, cameraName, trackId });
     res.json({ ok: true });
@@ -1913,7 +1964,7 @@ app.post('/api/monitoring/batch', async (req, res) => {
       return res.status(400).json({ error: 'cameraId and detections[] required' });
     }
 
-    const camera = await Camera.findById(cameraId);
+    const camera = await Camera.findOne(cameraFilter(req.user, cameraId));
     if (!camera) return res.status(404).json({ error: 'Camera not found' });
 
     // Notify user about unmapped tracks so they can assign them in the app
@@ -1940,6 +1991,8 @@ app.post('/api/monitoring/batch', async (req, res) => {
         if (!mapping) continue;
         resolvedCatId = mapping.catId;
       }
+      // A camera may only record activity for its owner's cats
+      if (!(await Cat.exists({ _id: resolvedCatId, userId: camera.userId }))) continue;
 
       const rawData = {
         catId: resolvedCatId,
@@ -1991,6 +2044,7 @@ app.post('/api/analyze-frame', async (req, res) => {
     const { catId, frame, mediaType, autoIdentify } = req.body;
 
     if (!frame) return res.status(400).json({ error: 'No frame provided' });
+    if (catId && !(await canWriteCat(req.user, catId))) return res.status(404).json({ error: 'Cat not found' });
     if (!process.env.ANTHROPIC_API_KEY || process.env.ANTHROPIC_API_KEY === 'your_anthropic_api_key_here') {
       return res.status(400).json({ error: 'ANTHROPIC_API_KEY not configured in .env' });
     }
@@ -1999,8 +2053,8 @@ app.post('/api/analyze-frame', async (req, res) => {
     let resolvedCatId = catId;
 
     if (autoIdentify) {
-      // Load all cats that have reference photos
-      const catsWithPhotos = await Cat.find({ referencePhoto: { $exists: true, $ne: null } })
+      // Load the user's cats that have reference photos
+      const catsWithPhotos = await Cat.find({ ...(!req.user.isDetector && { userId: req.user.id }), referencePhoto: { $exists: true, $ne: null } })
         .select('_id name breed referencePhoto referencePhotoType').lean();
 
       analysis = await identifyAndAnalyzeFrame(frame, mediaType || 'image/jpeg', catsWithPhotos);
@@ -2080,7 +2134,7 @@ app.post('/api/analyze-frame-multi', async (req, res) => {
       return res.status(400).json({ error: 'ANTHROPIC_API_KEY not configured in .env' });
     }
 
-    const catsWithPhotos = await Cat.find({ referencePhoto: { $exists: true, $ne: null } })
+    const catsWithPhotos = await Cat.find({ ...(!req.user.isDetector && { userId: req.user.id }), referencePhoto: { $exists: true, $ne: null } })
       .select('_id name breed referencePhoto referencePhotoType userId').lean();
 
     const analyses = await analyzeAllCatsInFrame(frame, mediaType || 'image/jpeg', catsWithPhotos);

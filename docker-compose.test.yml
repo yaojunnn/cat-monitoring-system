@@ -1,0 +1,14 @@
+# Throwaway database for automated tests. Its data lives in memory only.
+name: catmon-test
+services:
+  mongo-test:
+    image: mongo:7
+    ports:
+      - "127.0.0.1:27018:27017"
+    tmpfs:
+      - /data/db
+    healthcheck:
+      test: ["CMD", "mongosh", "--quiet", "--eval", "db.adminCommand('ping')"]
+      interval: 3s
+      timeout: 5s
+      retries: 20

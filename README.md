@@ -116,6 +116,28 @@ flutter pub get
 flutter run                 # or install CatMon.apk directly on Android
 ```
 
+## Testing
+
+Needs Docker Desktop running, Google Chrome, and `npm install` done in the backend and frontend folders.
+
+```bash
+run-tests.bat               # everything (Windows)
+```
+
+Or one part at a time, from the project root:
+
+```bash
+docker compose -f docker-compose.test.yml up -d --wait    # throwaway test database
+
+cd cat-monitoring-backend && npm test                     # API tests
+cd e2e && npm install && npm test                         # browser tests (Playwright)
+cd e2e && npm run test:ui                                 # watch the browser tests run
+
+docker compose -f docker-compose.test.yml down            # stop the test database
+```
+
+Tests run a temporary copy of the server against a local database. They never read `.env` or connect to Atlas.
+
 ## AI Model
 
 The behaviour classifier is a MobileNetV2-based CNN trained on the Roboflow *Cat Behaviour* dataset with 7 classes:

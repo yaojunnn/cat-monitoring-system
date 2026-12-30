@@ -5,7 +5,8 @@
   "main": "server-with-behavior.js",
   "scripts": {
     "start": "node server-with-behavior.js",
-    "dev": "nodemon server-with-behavior.js"
+    "dev": "nodemon server-with-behavior.js",
+    "test": "node --test --test-reporter=spec test/auth.test.js test/cats-and-cameras.test.js test/monitoring.test.js test/access.test.js"
   },
   "keywords": [
     "cat",
