@@ -82,6 +82,24 @@ test('View Clip opens the clip without exposing the login', async ({ app, accoun
   expect(tab.url()).not.toContain(account.token);
 });
 
+test('Live Camera shows video, and reconnects after a failure', async ({ app, account }) => {
+  const { page } = app;
+  await account.post('/api/cameras', { name: 'Garden', source: '1' });
+  const links = [];
+  await page.route('**/api/streams/*', (route) => {
+    links.push(route.request().url());
+    return links.length === 1 ? route.abort() : route.continue();
+  });
+  await app.open({ tab: 'Live Camera', onboarding: true });
+  await expect(page.getByText('Reconnecting…')).toBeVisible();
+
+  const video = page.getByRole('img', { name: 'Garden' });
+  await expect.poll(() => video.evaluate((img) => img.naturalWidth), { timeout: 15_000 }).toBe(32);
+  await expect(page.getByText('Reconnecting…')).toHaveCount(0);
+  expect(new Set(links).size).toBeGreaterThan(1); // a retry must not reuse the old link
+  expect(links.join()).not.toContain(account.token);
+});
+
 test('every page opens without crashing', async ({ app, account }) => {
   const { page } = app;
   const errors = [];

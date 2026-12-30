@@ -2505,33 +2505,39 @@ function AlertsPanel({ alerts, cats = [], onResolve }) {
 // ==================== LIVE CAMERA TAB ====================
 
 function MjpegPanel({ camera }) {
-  const [key, setKey] = useState(0);
-  const [retries, setRetries] = useState(0);
+  const [streamUrl, setStreamUrl] = useState('');
+  const [attempt, setAttempt] = useState(0);
+  const [failing, setFailing] = useState(false);
   const retryRef = useRef(null);
 
-  // Always stream through the backend proxy so viewers can also watch
-  const token = getToken();
-  const streamUrl = `${API}/api/live/${camera._id}/stream?token=${encodeURIComponent(token)}`;
+  const retry = useCallback(() => {
+    setFailing(true);
+    clearTimeout(retryRef.current);
+    retryRef.current = setTimeout(() => setAttempt((n) => n + 1), 3000);
+  }, []);
 
-  function handleError() {
-    retryRef.current = setTimeout(() => {
-      setRetries((r) => r + 1);
-      setKey((k) => k + 1);
-    }, 3000);
-  }
-
-  useEffect(() => () => clearTimeout(retryRef.current), []);
+  // Stream through the backend so viewers can also watch. Links expire, so every attempt gets a new one.
+  useEffect(() => {
+    let active = true;
+    axios.post(`${API}/api/live/${camera._id}/stream-link`)
+      .then(({ data }) => { if (active) setStreamUrl(`${API}${data.path}`); })
+      .catch(() => { if (active) retry(); });
+    return () => { active = false; clearTimeout(retryRef.current); };
+  }, [camera._id, attempt, retry]);
 
   return (
     <div style={{ position: 'relative', background: '#000', borderRadius: 8, overflow: 'hidden', minHeight: 200 }}>
-      <img
-        key={key}
-        src={streamUrl}
-        alt={camera.name}
-        onError={handleError}
-        style={{ width: '100%', display: 'block', borderRadius: 8 }}
-      />
-      {retries > 0 && (
+      {streamUrl && (
+        <img
+          key={streamUrl}
+          src={streamUrl}
+          alt={camera.name}
+          onLoad={() => setFailing(false)}
+          onError={retry}
+          style={{ width: '100%', display: 'block', borderRadius: 8 }}
+        />
+      )}
+      {failing && (
         <div style={{
           position: 'absolute', bottom: 8, right: 8,
           background: 'rgba(0,0,0,0.65)', color: '#f59e0b',

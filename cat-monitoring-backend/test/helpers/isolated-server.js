@@ -38,7 +38,7 @@ function freePort() {
   });
 }
 
-async function startServer({ port, dbName, corsOrigin = 'http://localhost:3000' } = {}) {
+async function startServer({ port, dbName, corsOrigin = 'http://localhost:3000', streamBase = 'http://127.0.0.1:9' } = {}) {
   port = port || await freePort();
   dbName = dbName || `catmon_test_${process.pid}_${Date.now()}`;
   const uri = databaseUri(dbName);
@@ -54,7 +54,7 @@ async function startServer({ port, dbName, corsOrigin = 'http://localhost:3000' 
   Object.assign(env, {
     PORT: String(port), MONGODB_URI: uri, JWT_SECRET, DETECTOR_TOKEN,
     CORS_ORIGIN: corsOrigin, NODE_PATH: path.join(BACKEND_DIR, 'node_modules'),
-    GO2RTC_URL: 'http://127.0.0.1:9', STREAM_BASE: 'http://127.0.0.1:9',
+    GO2RTC_URL: 'http://127.0.0.1:9', STREAM_BASE: streamBase,
   });
 
   let output = '';

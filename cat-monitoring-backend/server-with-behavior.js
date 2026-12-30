@@ -8,6 +8,8 @@ const fs = require('fs');
 const path = require('path');
 const bcrypt = require('bcryptjs');
 const jwt = require('jsonwebtoken');
+const { Readable } = require('stream');
+const { pipeline } = require('stream/promises');
 const nodemailer = require('nodemailer');
 const crypto = require('crypto');
 const { spawn } = require('child_process');
@@ -1133,10 +1135,11 @@ function broadcastToCat(catId, userId, data) {
   });
 }
 
-// ==================== CLIP LINKS ====================
-// A browser tab cannot send the login header, so apps ask for a short-lived link that opens
-// one clip. It has its own secret, so a clip link can never be used to log in.
+// ==================== CLIP AND VIDEO LINKS ====================
+// A browser tab or <img> cannot send the login header, so apps ask for a short-lived link to
+// one clip or camera. Each kind has its own secret, so a link can never be used to log in.
 const CLIP_LINK_SECRET = `${JWT_SECRET}:clip-link`;
+const STREAM_LINK_SECRET = `${JWT_SECRET}:stream-link`;
 
 function sendClip(res, alert) {
   const file = alert?.clipPath && path.join(CLIPS_DIR, path.basename(alert.clipPath));
@@ -1152,6 +1155,27 @@ app.get('/api/clips/:key', async (req, res) => {
   try {
     sendClip(res, await Alert.findById(alertId));
   } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
+// Live video: passes on the MJPEG stream from camera_manager until the viewer leaves
+app.get('/api/streams/:key', async (req, res) => {
+  let cameraId;
+  try { ({ cameraId } = jwt.verify(req.params.key, STREAM_LINK_SECRET)); }
+  catch { return res.status(401).send('This video link has expired'); }
+
+  const upstream = new AbortController();
+  res.on('close', () => upstream.abort());
+  try {
+    const streamBase = process.env.STREAM_BASE || 'http://localhost:5002';
+    const video = await fetch(`${streamBase}/stream/${cameraId}`, { signal: upstream.signal });
+    if (!video.ok) return res.status(502).send('Stream unavailable');
+    res.setHeader('Content-Type', video.headers.get('content-type') || 'multipart/x-mixed-replace; boundary=frame');
+    res.setHeader('Cache-Control', 'no-cache');
+    await pipeline(Readable.fromWeb(video.body), res);
+  } catch {
+    // The viewer left, or the camera manager is off or stopped
+    if (!res.headersSent && !res.destroyed) res.status(502).send('Stream unavailable');
+  }
 });
 
 // ==================== PROTECT ALL /api/* EXCEPT /api/auth/* ====================
@@ -1800,55 +1824,21 @@ app.get('/api/live-cameras', async (req, res) => {
   }
 });
 
-// ── MJPEG stream proxy — authenticated, works for owners AND viewers ─────────
-// Stream URL: /api/live/:cameraId/stream?token=<jwt>
-// Using query token because <img> tags can't set Authorization headers.
+// The owner may watch a camera, and so may viewers of a cat that is linked to it
+async function canViewCamera(camera, userId) {
+  if (camera.userId.toString() === userId) return true;
+  const catIds = camera.catMappings.map((m) => m.catId);
+  return !!(await Share.exists({ catId: { $in: catIds }, viewerUserId: userId, accepted: true }));
+}
 
-app.get('/api/live/:cameraId/stream', async (req, res) => {
+// Get a link that starts this camera's video within the next minute without logging in
+app.post('/api/live/:cameraId/stream-link', async (req, res) => {
   try {
-    // Auth via query token (img tags can't set headers)
-    const token = req.query.token;
-    if (!token) return res.status(401).send('No token');
-    let userId;
-    try { userId = jwt.verify(token, JWT_SECRET).id; }
-    catch { return res.status(401).send('Invalid token'); }
-
     const camera = await Camera.findById(req.params.cameraId);
-    if (!camera) return res.status(404).send('Camera not found');
-
-    // Access check: owner OR viewer with share on a mapped cat
-    const isOwner = camera.userId.toString() === userId;
-    if (!isOwner) {
-      const catIds = camera.catMappings.map((m) =>
-        typeof m.catId === 'object' ? m.catId._id || m.catId : m.catId
-      );
-      const share = await Share.findOne({
-        catId: { $in: catIds }, viewerUserId: userId, accepted: true,
-      });
-      if (!share) return res.status(403).send('Access denied');
-    }
-
-    // Proxy the MJPEG stream from camera_manager
-    const streamBase = process.env.STREAM_BASE || 'http://localhost:5002';
-    const upstream = await fetch(`${streamBase}/stream/${req.params.cameraId}`);
-    if (!upstream.ok) return res.status(502).send('Stream unavailable');
-
-    res.setHeader('Content-Type', upstream.headers.get('content-type') || 'multipart/x-mixed-replace; boundary=frame');
-    res.setHeader('Cache-Control', 'no-cache');
-    res.setHeader('Connection', 'keep-alive');
-
-    // Pipe stream — abort when client disconnects
-    const reader = upstream.body.getReader();
-    req.on('close', () => reader.cancel());
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      if (!res.writableEnded) res.write(Buffer.from(value));
-    }
-    res.end();
-  } catch (err) {
-    if (!res.headersSent) res.status(500).send(err.message);
-  }
+    if (!camera || !(await canViewCamera(camera, req.user.id))) return res.status(404).json({ error: 'Camera not found' });
+    const key = jwt.sign({ cameraId: camera._id.toString() }, STREAM_LINK_SECRET, { expiresIn: '1m' });
+    res.json({ path: `/api/streams/${key}` });
+  } catch (err) { res.status(500).json({ error: err.message }); }
 });
 
 // ── Single JPEG snapshot — used by Flutter (polls frames via Authorization header) ──
@@ -1857,16 +1847,7 @@ app.get('/api/live/:cameraId/snapshot', async (req, res) => {
     const camera = await Camera.findById(req.params.cameraId);
     if (!camera) return res.status(404).send('Camera not found');
 
-    const isOwner = camera.userId.toString() === req.user.id;
-    if (!isOwner) {
-      const catIds = camera.catMappings.map((m) =>
-        typeof m.catId === 'object' ? m.catId._id || m.catId : m.catId
-      );
-      const share = await Share.findOne({
-        catId: { $in: catIds }, viewerUserId: req.user.id, accepted: true,
-      });
-      if (!share) return res.status(403).send('Access denied');
-    }
+    if (!(await canViewCamera(camera, req.user.id))) return res.status(403).send('Access denied');
 
     const streamBase = process.env.STREAM_BASE || 'http://localhost:5002';
     const upstream = await fetch(`${streamBase}/snapshot/${req.params.cameraId}`);
