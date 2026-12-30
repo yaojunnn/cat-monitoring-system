@@ -1,0 +1,10 @@
+node_modules
+venv
+__pycache__
+.env
+*firebase-adminsdk*.json
+*service-account*.json
+backups
+clips
+training_data
+*.keras

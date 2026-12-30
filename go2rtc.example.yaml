@@ -1,0 +1,12 @@
+# go2rtc config
+# Streams are managed automatically by the backend via the go2rtc REST API.
+# You do NOT need to add cameras here manually — just add them in the app's Cameras tab.
+# go2rtc web UI: http://localhost:1984
+
+api:
+  listen: ":1984"
+
+rtsp:
+  listen: ":8554"
+
+streams: {}

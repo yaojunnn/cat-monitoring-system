@@ -1,0 +1,53 @@
+# ── Secrets & credentials ─────────────────────────────────────────────────────
+.env
+*firebase-adminsdk*.json
+*service-account*.json
+# Contains camera logins; commit go2rtc.example.yaml instead
+go2rtc.yaml
+# Download from Firebase Console into cat-monitoring-flutter/android/app/
+google-services.json
+
+# ── Node.js ───────────────────────────────────────────────────────────────────
+node_modules/
+npm-debug.log*
+
+# ── Python ────────────────────────────────────────────────────────────────────
+__pycache__/
+*.pyc
+*.pyo
+venv/
+.venv/
+
+# ── Runtime / generated files ─────────────────────────────────────────────────
+detection_log_*.csv
+cat_profiles_*.json
+behavior_data.json
+backups/
+clips/
+
+# ── Large binaries & training data ────────────────────────────────────────────
+*.apk
+go2rtc.exe
+*.keras
+cat-monitoring-backend/training_data/
+
+# ── Flutter / Dart ────────────────────────────────────────────────────────────
+cat-monitoring-flutter/build/
+cat-monitoring-flutter/.dart_tool/
+cat-monitoring-flutter/.flutter-plugins
+cat-monitoring-flutter/.flutter-plugins-dependencies
+cat-monitoring-flutter/*.iml
+
+# ── React frontend ────────────────────────────────────────────────────────────
+cat-monitoring-frontend/build/
+cat-monitoring-frontend/.env
+
+# ── IDE settings ──────────────────────────────────────────────────────────────
+.vscode/
+.idea/
+*.suo
+*.user
+
+# ── OS files ──────────────────────────────────────────────────────────────────
+.DS_Store
+Thumbs.db

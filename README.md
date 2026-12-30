@@ -1,1 +1,171 @@
-# cat-monitoring-system
+# CatMon — Cat Monitoring System
+
+An AI-powered cat monitoring system built as a Final Year Project. It uses a CCTV/IP camera to detect, track, and classify cat behaviour in real time, and delivers live updates to a mobile app.
+
+## System Architecture
+
+```
+IP Camera (RTSP)
+      │
+      ▼
+go2rtc (RTSP proxy)
+      │
+      ▼
+Python Camera Manager  ──────────────────────────────────┐
+  • YOLOv8n cat detection (conf=0.20)                     │  MJPEG stream
+  • Custom NMS (removes glass-reflection duplicates)      │  http://localhost:5002/stream/<cameraId>
+  • CentroidTracker (consistent track IDs across frames)  │
+  • TFLite CNN behaviour classification                   │
+  • Auto cat-identity assignment                          │
+      │  REST + WebSocket                                 │
+      ▼                                                   ▼
+Node.js Backend Server                           Flutter Mobile App (Android/iOS)
+  • MongoDB (user/cat/camera/monitoring data)      • Real-time WebSocket feed
+  • JWT authentication                             • Live MJPEG camera viewer
+  • WebSocket broadcast                            • Activity charts (fl_chart)
+  • Alert management                               • Alert management + video clips
+  • Push notifications (FCM)                       • Cat & camera CRUD
+  • Email-to-vet (SMTP)                            • PDF activity reports
+  • REST API                                       • Track-to-cat mapping UI
+```
+
+## Repository Structure
+
+```
+cat-monitoring-system/
+├── cat-monitoring-backend/      # Node.js server + Python AI detector
+│   ├── server-with-behavior.js  # Main Node.js API + WebSocket server
+│   ├── camera_manager.py        # Python RTSP → YOLO → behaviour pipeline
+│   ├── motion_detector.py       # CentroidTracker, NMS, TFLite inference
+│   ├── fcm.js                   # Firebase Cloud Messaging push helper
+│   ├── vision-analyzer.js       # Claude AI vision frame analysis
+│   ├── train_model.py           # CNN model training script
+│   ├── prepare_dataset.py       # Training data preparation
+│   ├── evaluate.py              # Per-class accuracy evaluation
+│   ├── dataset_processor.py     # Behaviour knowledge base generator
+│   ├── cat_activity_model_best.tflite  # Trained TFLite model
+│   ├── yolov8n.pt               # YOLOv8 nano weights
+│   ├── requirements.txt         # Python dependencies
+│   ├── package.json             # Node.js dependencies
+│   └── .env.example             # Environment variable template
+│
+├── cat-monitoring-flutter/      # Flutter mobile app (Android/iOS/Windows)
+│   ├── lib/main.dart            # Entire Flutter application (single-file)
+│   ├── pubspec.yaml             # Flutter dependencies
+│   └── assets/                  # App icon and assets
+│
+├── cat-monitoring-frontend/     # React web dashboard (optional)
+│   ├── src/                     # React source files
+│   └── package.json
+│
+├── go2rtc.exe                   # RTSP proxy binary (Windows)
+├── go2rtc.yaml                  # go2rtc stream configuration
+├── docker-compose.yml           # Docker deployment configuration
+├── CatMon.apk                   # Pre-built Android APK
+└── README.md                    # This file
+```
+
+## Quick Start
+
+### Prerequisites
+
+- Node.js 18+
+- Python 3.10+
+- Flutter 3.x (for mobile app)
+- MongoDB Atlas account (free tier works)
+- An IP camera with RTSP stream
+
+### 1 — Backend (Node.js)
+
+```bash
+cd cat-monitoring-backend
+cp .env.example .env        # fill in MONGODB_URI and JWT_SECRET at minimum
+npm install
+npm run dev                 # starts on port 5000
+```
+
+### 2 — Python Camera Manager
+
+```bash
+cd cat-monitoring-backend
+python -m venv venv
+venv\Scripts\activate       # Windows
+pip install -r requirements.txt
+
+python camera_manager.py \
+  --username <your-app-username> \
+  --password <your-app-password> \
+  --backend http://localhost:5000 \
+  --stream-port 5002
+```
+
+### 3 — go2rtc RTSP Proxy (optional, for IP cameras)
+
+Download `go2rtc.exe` from https://github.com/AlexxIT/go2rtc/releases into this folder, copy `go2rtc.example.yaml` to `go2rtc.yaml`, then run:
+
+```bash
+./go2rtc.exe -config go2rtc.yaml
+```
+
+### 4 — Flutter Mobile App
+
+```bash
+cd cat-monitoring-flutter
+flutter pub get
+# Update kApiBase in lib/main.dart to your machine's IP address
+flutter run                 # or install CatMon.apk directly on Android
+```
+
+## AI Model
+
+The behaviour classifier is a MobileNetV2-based CNN trained on the Roboflow *Cat Behaviour* dataset with 7 classes:
+
+| Class | Description |
+|---|---|
+| `cat_drinking` | Drinking from a bowl |
+| `cat_eating` | Eating |
+| `cat_fighting` | Fighting or rough play |
+| `cat_laying` | Sleeping / resting |
+| `cat_playing` | Playing |
+| `cat_sitting` | Sitting still |
+| `cat_stratching` | Scratching surfaces |
+
+To retrain the model from scratch:
+
+```bash
+cd cat-monitoring-backend
+python download_datasets.py
+python prepare_dataset.py
+python train_model.py --data_dir ./training_data --epochs 30 --backbone efficientnet
+python evaluate.py
+```
+
+## Cat Identity Tracking
+
+The system uses a `CentroidTracker` (in `motion_detector.py`) to assign stable integer track IDs across frames using Euclidean centroid distance matching. Identity assignment works as follows:
+
+1. On startup the server clears all camera mappings.
+2. When a new track ID appears, `try_auto_assign` checks if exactly one registered cat is unaccounted for — if so, it assigns automatically.
+3. If multiple cats are unaccounted for, the app shows a banner to prompt manual assignment.
+4. Every 10 seconds the detector re-fetches mappings from the server to pick up app-side changes.
+
+## Alerts
+
+| Alert Type | Condition | Severity |
+|---|---|---|
+| `sleeping_too_long` | Sleeping > 2 hours continuously | Low |
+| `no_eating` | No eating detected > 12 hours | High |
+| `abnormal_behavior` | Scratching > 5 minutes continuously | Medium |
+| `disappeared` | Cat not seen > 30 minutes | High |
+
+## Environment Variables
+
+Copy `cat-monitoring-backend/.env.example` to `.env` and fill in:
+
+| Variable | Required | Description |
+|---|---|---|
+| `MONGODB_URI` | Yes | MongoDB Atlas connection string |
+| `JWT_SECRET` | Yes | Secret for signing JWT tokens |
+| `SMTP_USER` / `SMTP_PASS` | Optional | Gmail address + App Password for email alerts |
+| `ANTHROPIC_API_KEY` | Optional | Enables Claude AI frame analysis |
+| `FCM_ENABLED` | Optional | Set `true` + add Firebase service account for push notifications |
