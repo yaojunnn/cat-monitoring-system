@@ -34,6 +34,21 @@ test('an unknown activity is rejected', async () => {
   assert.equal(res.status, 400);
 });
 
+test('every activity the camera reports is saved, without a false alarm', async () => {
+  const { token } = await api.newUser();
+  const cat = await api.newCat(token);
+  const camera = await api.ok(api.call('POST', '/api/cameras', { token, body: { name: 'Hall', source: '0' } }));
+  const activities = ['sleeping/sitting', 'eating/drinking', 'grooming/scratching', 'walking', 'playing/fighting'];
+  for (const activity of activities) {
+    await api.ok(api.call('POST', '/api/monitoring/batch', { token,
+      body: { cameraId: camera._id, detections: [{ trackId: 1, catId: cat._id, activity, confidence: 0.9 }] } }));
+  }
+  const saved = (await api.call('GET', `/api/monitoring/${cat._id}`, { token })).body;
+  assert.deepEqual(saved.map((r) => r.activity).sort(), [...activities].sort());
+  assert.deepEqual(saved.map((r) => r.alertLevel), activities.map(() => 'normal'));
+  assert.deepEqual((await api.call('GET', '/api/alerts?resolved=false', { token })).body, []);
+});
+
 test('only the owner can clear history', async () => {
   const owner = await api.newUser('owner');
   const stranger = await api.newUser('stranger');

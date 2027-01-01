@@ -168,6 +168,21 @@ for (const [name, auth] of [
   });
 }
 
+test('the detector gets only the cats of the camera owner, and can clear old mappings', async () => {
+  const detector = { headers: { 'x-detector-token': DETECTOR_TOKEN } };
+  const strangersCat = await api.newCat(stranger.token);
+  const cats = await api.ok(api.call('GET', `/api/cameras/${camera._id}/cats`, detector));
+  assert.ok(cats.some((c) => c._id === cat._id));
+  assert.ok(!cats.some((c) => c._id === strangersCat._id));
+
+  const as = { token: stranger.token };
+  assert.equal((await api.call('GET', `/api/cameras/${camera._id}/cats`, as)).status, 404);
+  assert.equal((await api.call('DELETE', `/api/cameras/${camera._id}/mappings`, as)).status, 404);
+
+  await api.ok(api.call('DELETE', `/api/cameras/${camera._id}/mappings`, detector));
+  assert.deepEqual((await api.ok(api.call('GET', `/api/cameras/${camera._id}/mappings`, detector))).catMappings, []);
+});
+
 test('the owner can edit and clear camera mappings', async () => {
   const save = (catMappings) => api.ok(api.call('PUT', `/api/cameras/${camera._id}`, { token: owner.token, body: { catMappings } }));
   assert.equal((await save([{ trackId: 1, catId: cat._id }])).catMappings.length, 1);

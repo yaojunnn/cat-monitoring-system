@@ -65,7 +65,23 @@ cat-monitoring-system/
 └── README.md                    # This file
 ```
 
-## Quick Start
+## Run with Docker
+
+Starts the database, backend, AI cat detection, go2rtc and website together. Needs only Docker Desktop.
+
+```bash
+cp cat-monitoring-backend/.env.example cat-monitoring-backend/.env   # first time only: fill in JWT_SECRET
+docker compose up -d --build
+```
+
+1. Open http://localhost:3000, register, and add your cat and camera (`rtsp://...`).
+2. Detection starts within about 10 seconds. It watches every user's cameras at the same time and keeps running after logout or a restart.
+
+Useful commands: `docker compose logs -f backend` shows the detection messages, `docker compose down` stops everything and keeps the data.
+
+Docker uses its own database, not Atlas. USB webcams do not work in Docker on Windows or Mac; use an RTSP camera, or run without Docker as below.
+
+## Run without Docker
 
 ### Prerequisites
 
@@ -86,26 +102,18 @@ npm run dev                 # starts on port 5000
 
 ### 2 — Python Camera Manager
 
+Install it once. The backend starts it by itself for every user's cameras, so there is no command to run.
+
 ```bash
 cd cat-monitoring-backend
 python -m venv venv
 venv\Scripts\activate       # Windows
 pip install -r requirements.txt
-
-python camera_manager.py \
-  --username <your-app-username> \
-  --password <your-app-password> \
-  --backend http://localhost:5000 \
-  --stream-port 5002
 ```
 
 ### 3 — go2rtc RTSP Proxy (optional, for IP cameras)
 
-Download `go2rtc.exe` from https://github.com/AlexxIT/go2rtc/releases into this folder, copy `go2rtc.example.yaml` to `go2rtc.yaml`, then run:
-
-```bash
-./go2rtc.exe -config go2rtc.yaml
-```
+Download `go2rtc.exe` from https://github.com/AlexxIT/go2rtc/releases into this folder, and copy `go2rtc.example.yaml` to `go2rtc.yaml`. The backend starts it by itself.
 
 ### 4 — Flutter Mobile App
 

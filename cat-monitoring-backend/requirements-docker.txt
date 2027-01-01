@@ -1,0 +1,13 @@
+# What camera_manager.py needs inside the Docker image (Linux, Python 3.11, CPU only).
+# For running on your own PC, use requirements.txt instead.
+--extra-index-url https://download.pytorch.org/whl/cpu
+torch==2.5.1+cpu
+torchvision==0.20.1+cpu
+ultralytics>=8.3,<9
+opencv-python>=4.8,<4.12
+ai-edge-litert>=1.2,<3
+numpy>=1.23,<3
+pandas>=2,<3
+flask>=3,<4
+requests>=2.31,<3
+python-dotenv>=1,<2

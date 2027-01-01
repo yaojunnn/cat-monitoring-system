@@ -54,18 +54,9 @@ process.on('SIGTERM', () => { killChildren(); process.exit(0); });
 
 // ==================== CAMERA MANAGER LIFECYCLE ====================
 
-let _cameraManagerProc  = null;
-let _cameraManagerToken = null; // stored so we can restart with same token
-
-function startCameraManager(jwtToken) {
-  _cameraManagerToken = jwtToken;
-
-  // Kill any existing instance first
-  if (_cameraManagerProc) {
-    try { _cameraManagerProc.kill('SIGTERM'); } catch (_) {}
-    _cameraManagerProc = null;
-  }
-
+// One AI process watches every user's cameras for as long as the server runs,
+// whether or not anyone is logged in. It follows camera changes by itself.
+function startCameraManager() {
   const venvPython    = path.join(__dirname, 'venv', 'Scripts', 'python.exe');
   const python        = fs.existsSync(venvPython) ? venvPython : 'python';
   const cameraManager = path.join(__dirname, 'camera_manager.py');
@@ -74,30 +65,22 @@ function startCameraManager(jwtToken) {
     return;
   }
 
-  const proc = spawnChild('camera_manager', python,
-    [cameraManager, '--jwt', jwtToken], { cwd: __dirname });
-
-  proc.on('exit', (code, signal) => {
-    _cameraManagerProc = null;
-    // Only auto-restart on unexpected exit (not when we killed it intentionally)
-    if (signal !== 'SIGTERM' && signal !== 'SIGKILL' && _cameraManagerToken) {
-      console.log(`[camera_manager] crashed (code ${code}), restarting in 5s…`);
-      setTimeout(() => {
-        if (_cameraManagerToken) startCameraManager(_cameraManagerToken);
-      }, 5000);
-    }
+  const proc = spawnChild('camera_manager', python, [cameraManager], {
+    cwd: __dirname,
+    env: {
+      ...process.env,
+      BACKEND_URL: `http://localhost:${PORT}`,
+      DETECTOR_TOKEN,
+      DETECTOR_USERNAME: '', // all users, not one account
+      PYTHONUTF8: '1',       // its messages contain emoji, which Windows cannot print otherwise
+      PYTHONUNBUFFERED: '1',
+    },
   });
-
-  _cameraManagerProc = proc;
-}
-
-function stopCameraManager() {
-  _cameraManagerToken = null; // prevent auto-restart
-  if (_cameraManagerProc) {
-    try { _cameraManagerProc.kill('SIGTERM'); } catch (_) {}
-    _cameraManagerProc = null;
-    console.log('[camera_manager] stopped');
-  }
+  proc.on('exit', (code) => {
+    if (code === 3) return; // its Python packages are not installed
+    console.log('[camera_manager] stopped unexpectedly, restarting in 10s…');
+    setTimeout(startCameraManager, 10000);
+  });
 }
 
 // ==================== ALERT CLIP RECORDING ====================
@@ -114,7 +97,7 @@ async function recordAlertClip(catId, alertId, duration = 15) {
 
     const clipFile = `alert_${alertId}.mp4`;
     const clipPath  = path.join(CLIPS_DIR, clipFile);
-    const rtspUrl   = `rtsp://localhost:8554/cam_${camera._id}`;
+    const rtspUrl   = `${process.env.GO2RTC_RTSP_URL || 'rtsp://localhost:8554'}/cam_${camera._id}`;
 
     await new Promise((resolve, reject) => {
       const ffmpeg = spawn('ffmpeg', [
@@ -187,7 +170,7 @@ async function go2rtcAddStream(cameraId, rtspUrl) {
     const name = go2rtcStreamName(cameraId);
     const url = `${GO2RTC_URL}/api/streams?name=${encodeURIComponent(name)}&src=${encodeURIComponent(rtspUrl)}`;
     await fetch(url, { method: 'PUT' });
-    console.log(`[go2rtc] registered stream: ${name} → ${rtspUrl}`);
+    console.log(`[go2rtc] registered stream: ${name}`); // not the address: it contains the camera login
   } catch (e) {
     console.warn('[go2rtc] could not register stream (go2rtc may not be running):', e.message);
   }
@@ -275,7 +258,9 @@ const monitoringDataSchema = new mongoose.Schema({
   activity: {
     type: String,
     enum: ['sleeping', 'playing', 'eating', 'walking', 'grooming', 'idle',
-           'drinking', 'fighting', 'scratching'],
+           'drinking', 'fighting', 'scratching',
+           // Sent by camera_manager.py
+           'sleeping/sitting', 'eating/drinking', 'grooming/scratching', 'playing/fighting'],
   },
   zone: { type: String, default: 'Unknown' },
   posture: { type: String, enum: ['curled', 'stretched', 'upright', 'crouched', 'sitting', 'unknown'], default: 'unknown' },
@@ -499,8 +484,6 @@ app.post('/api/auth/login', loginLimiter, async (req, res) => {
     if (!match) return res.status(401).json({ error: 'Invalid username/email or password' });
     const token = jwt.sign({ id: user._id, username: user.username }, JWT_SECRET, { expiresIn: '7d' });
     res.json({ token, user: { id: user._id, username: user.username, email: user.email } });
-    // Start camera manager for this user (kills any previous instance)
-    startCameraManager(token);
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
@@ -515,7 +498,6 @@ app.post('/api/auth/fcm-token', authMiddleware, async (req, res) => {
 });
 
 app.post('/api/auth/logout', authMiddleware, (req, res) => {
-  stopCameraManager();
   res.json({ ok: true });
 });
 
@@ -841,6 +823,12 @@ function inferPosture(activity) {
     scratching: 'sitting',
     idle:       'sitting',
     sitting:    'sitting',
+    // Every activity camera_manager.py sends needs a posture here:
+    // 'unknown' is reported as a possible seizure and 'crouched' as distress
+    'sleeping/sitting':    'curled',
+    'eating/drinking':     'upright',
+    'grooming/scratching': 'sitting',
+    'playing/fighting':    'stretched',
   };
   return map[activity] || 'unknown';
 }
@@ -875,6 +863,8 @@ function analyzeBehavior(monitoringData) {
   // Map new CV activity names to knowledge-base entries
   const ACTIVITY_KB_MAP = {
     drinking: 'eating', scratching: 'grooming', fighting: 'aggressive',
+    'sleeping/sitting': 'sleeping', 'eating/drinking': 'eating',
+    'grooming/scratching': 'grooming', 'playing/fighting': 'playing',
   };
   const lookupActivity = ACTIVITY_KB_MAP[activity] || activity;
 
@@ -1180,7 +1170,8 @@ app.get('/api/streams/:key', async (req, res) => {
 
 // ==================== PROTECT ALL /api/* EXCEPT /api/auth/* ====================
 
-const DETECTOR_TOKEN = process.env.DETECTOR_TOKEN || '';
+// Shared with camera_manager.py only. A new random one per start unless set in .env.
+const DETECTOR_TOKEN = process.env.DETECTOR_TOKEN || crypto.randomBytes(32).toString('hex');
 
 app.use('/api', (req, res, next) => {
   if (req.path.startsWith('/auth/')) return next();
@@ -1942,6 +1933,28 @@ app.get('/api/cameras/:id/mappings', async (req, res) => {
   }
 });
 
+// Cats the detector may match to this camera: those of the camera's owner
+app.get('/api/cameras/:id/cats', async (req, res) => {
+  try {
+    const camera = await Camera.findOne(cameraFilter(req.user, req.params.id)).select('userId');
+    if (!camera) return res.status(404).json({ error: 'Camera not found' });
+    res.json(await Cat.find({ userId: camera.userId }).select('name'));
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// The detector forgets its track numbers when it (re)connects, so old mappings are wrong
+app.delete('/api/cameras/:id/mappings', async (req, res) => {
+  try {
+    const camera = await Camera.findOneAndUpdate(cameraFilter(req.user, req.params.id), { $set: { catMappings: [] } });
+    if (!camera) return res.status(404).json({ error: 'Camera not found' });
+    res.json({ message: 'Mappings cleared' });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
 // Auto-remap: camera_manager updates a track→cat mapping when track ID changes
 app.post('/api/cameras/:id/mappings', async (req, res) => {
   try {
@@ -2239,9 +2252,7 @@ server.listen(PORT, async () => {
     console.warn('[go2rtc] go2rtc.exe not found at', go2rtcExe, '— skipping');
   }
 
-  // camera_manager.py is NOT auto-started — it requires user credentials
-  // (--username / --password) and only makes sense when AI detection is needed.
-  // Run it manually: python camera_manager.py --username YOU --password PASS
+  startCameraManager();
 
   await loadBehaviorKnowledge();
 

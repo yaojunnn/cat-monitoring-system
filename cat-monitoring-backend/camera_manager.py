@@ -1,10 +1,11 @@
 """
 Multi-Camera Manager
-Reads all cameras from the backend, runs detection for each in a thread,
-and serves all MJPEG streams from a single Flask server on one port.
+Runs detection for every user's cameras, each in its own thread, and serves all
+MJPEG streams from a single Flask server on one port. Cameras that are added,
+changed or deleted in the app are picked up within SYNC_SECONDS.
 
-Usage:
-  python camera_manager.py [--backend http://localhost:5000] [--port 5002]
+The backend starts this by itself. To run it by hand for one account only:
+  python camera_manager.py --username <user> --password <pass>
 
 Stream URLs:
   http://localhost:5002/stream/<camera_id>
@@ -14,6 +15,7 @@ Stream URLs:
 import argparse
 import json
 import os
+import re
 import sys
 import time
 import datetime
@@ -23,7 +25,15 @@ import logging
 # Suppress h264/ffmpeg SEI warnings — must be set before cv2 import
 os.environ['OPENCV_LOG_LEVEL'] = 'OFF'
 os.environ['OPENCV_FFMPEG_LOGLEVEL'] = '-8'
+# OpenCV's default RTSP mode connects to some cameras but never gets a picture
+os.environ.setdefault('OPENCV_FFMPEG_CAPTURE_OPTIONS', 'rtsp_transport;tcp')
 os.environ['TF_ENABLE_ONEDNN_OPTS'] = '0'  # suppress oneDNN messages too
+
+try:
+    import cv2, dotenv, flask, numpy, pandas, requests, ultralytics  # noqa: F401,E401
+except ImportError as e:
+    print(f"AI detection is off: {e}. Run: pip install -r requirements.txt")
+    sys.exit(3)   # tells the backend not to keep restarting this
 
 import numpy as np
 import cv2
@@ -59,6 +69,7 @@ from motion_detector import (
     load_yolo,
     load_tflite_model,
     classify_crop,
+    auth_headers,
     fetch_camera_mappings,
     fetch_cat_names,
     update_backend_mapping,
@@ -70,6 +81,13 @@ from motion_detector import (
 )
 
 load_dotenv()
+
+SYNC_SECONDS = 10   # how often to check the backend for added, changed or deleted cameras
+
+
+def hide_login(source) -> str:
+    """Camera address without its username and password, for log messages."""
+    return re.sub(r"//[^/]*@", "//", str(source))
 
 # ── Shared frame store ────────────────────────────────────────────────────────
 # { camera_id: bytes (JPEG) }
@@ -92,10 +110,12 @@ try:
     @_stream_app.route('/stream/<camera_id>')
     def stream(camera_id):
         def generate():
-            while True:
+            last_seen = time.time()
+            while time.time() - last_seen < 15:   # give up when the camera has no video
                 with _frames_lock:
                     jpg = _frames.get(camera_id)
                 if jpg is not None:
+                    last_seen = time.time()
                     yield b'--frame\r\nContent-Type: image/jpeg\r\n\r\n' + jpg + b'\r\n'
                 time.sleep(0.033)
         return Response(generate(), mimetype='multipart/x-mixed-replace; boundary=frame')
@@ -198,9 +218,9 @@ def try_auto_assign(backend_url: str, camera_id: str, track_id: int,
     """
     if not backend_url or not camera_id:
         return None, None
-    headers = {"Authorization": f"Bearer {token}"} if token else {}
+    headers = auth_headers(token)
     try:
-        r = requests.get(f"{backend_url}/api/cats", headers=headers, timeout=5)
+        r = requests.get(f"{backend_url}/api/cameras/{camera_id}/cats", headers=headers, timeout=5)
         r.raise_for_status()
         all_cats = {c["_id"]: c.get("name", "Cat") for c in r.json()}
         if not all_cats:
@@ -218,7 +238,7 @@ def try_auto_assign(backend_url: str, camera_id: str, track_id: int,
         r2 = requests.post(
             f"{backend_url}/api/cameras/{camera_id}/mappings",
             json={"trackId": track_id, "catId": cat_id},
-            headers=headers,  # same JWT auth as the /api/cats call above
+            headers=headers,
             timeout=5,
         )
         r2.raise_for_status()
@@ -231,13 +251,13 @@ def try_auto_assign(backend_url: str, camera_id: str, track_id: int,
 
 # ── Per-camera detection thread ───────────────────────────────────────────────
 
-def run_camera(cam: dict, backend_url: str, model_path: str, token: str):
+def run_camera(cam: dict, backend_url: str, model_path: str, token: str, stop: threading.Event):
     camera_id = str(cam['_id'])
     name = cam.get('name', camera_id)
     source_raw = str(cam.get('source', '0'))
     source = int(source_raw) if source_raw.isdigit() else source_raw
 
-    print(f"[{name}] Starting — source: {source}")
+    print(f"[{name}] Starting — source: {hide_login(source)}")
 
     use_yolo = load_yolo()
     if use_yolo:
@@ -255,11 +275,11 @@ def run_camera(cam: dict, backend_url: str, model_path: str, token: str):
     log_path = os.path.join(os.path.dirname(__file__), f"detection_log_{camera_id}.csv")
     logger = EventLogger(log_path)
 
-    while True:
+    while not stop.is_set():
         cap = cv2.VideoCapture(source)
         if not cap.isOpened():
-            print(f"[{name}] Cannot open source {source}, retrying in 10s…")
-            time.sleep(10)
+            print(f"[{name}] Cannot open source {hide_login(source)}, retrying in 10s…")
+            stop.wait(10)
             continue
 
         # Request higher resolution from the camera
@@ -276,9 +296,8 @@ def run_camera(cam: dict, backend_url: str, model_path: str, token: str):
         # and the periodic refresh can trust that any mapping in the DB was made
         # during THIS session (not carried over from a previous one).
         try:
-            _jwt_h = {"Authorization": f"Bearer {token}"} if token else {}
-            requests.put(f"{backend_url}/api/cameras/{camera_id}",
-                         json={"catMappings": []}, headers=_jwt_h, timeout=5)
+            requests.delete(f"{backend_url}/api/cameras/{camera_id}/mappings",
+                            headers=auth_headers(token), timeout=5).raise_for_status()
             print(f"[{name}] Cleared stale catMappings for fresh session")
         except Exception as _e:
             print(f"[{name}] Warning: could not clear catMappings: {_e}")
@@ -314,11 +333,13 @@ def run_camera(cam: dict, backend_url: str, model_path: str, token: str):
 
         print(f"[{name}] Detection loop started — cat mappings: {cat_map}")
 
-        while True:
+        while not stop.is_set():
             ret, frame = cap.read()
             if not ret:
                 print(f"[{name}] Stream lost, reconnecting in 5s…")
-                time.sleep(5)
+                with _frames_lock:
+                    _frames.pop(camera_id, None)   # do not keep showing an old picture as live
+                stop.wait(5)
                 break  # break inner loop → reconnect
 
             # FPS cap — skip processing if too soon since last frame
@@ -332,7 +353,7 @@ def run_camera(cam: dict, backend_url: str, model_path: str, token: str):
             # but do NOT reload cat_map from DB — it holds stale trackIds from
             # previous sessions and would overwrite this session's auto-assignments.
             if time.time() - last_mapping_refresh > 10:
-                name_map = fetch_cat_names(backend_url, list(cat_map.values()), token)
+                name_map = fetch_cat_names(backend_url, camera_id, list(cat_map.values()), token)
                 # Pick up manual assignments made via the app DURING this session.
                 # A mapping is "fresh" if its catId differs from what was in the
                 # DB at startup — meaning the user changed it this session.
@@ -369,7 +390,7 @@ def run_camera(cam: dict, backend_url: str, model_path: str, token: str):
                             requests.post(
                                 f"{backend_url}/api/unmapped-track",
                                 json={"cameraId": camera_id, "cameraName": name, "trackId": stuck_tid},
-                                headers={"x-detector-token": token},
+                                headers=auth_headers(token),
                                 timeout=3,
                             )
                         except Exception:
@@ -571,7 +592,7 @@ def run_camera(cam: dict, backend_url: str, model_path: str, token: str):
                                 requests.post(
                                     f"{backend_url}/api/unmapped-track",
                                     json={"cameraId": camera_id, "cameraName": name, "trackId": tid},
-                                    headers={"x-detector-token": token},
+                                    headers=auth_headers(token),
                                     timeout=3,
                                 )
                             except Exception:
@@ -633,7 +654,52 @@ def run_camera(cam: dict, backend_url: str, model_path: str, token: str):
                 last_save = time.time()
 
         cap.release()
+        logger.save()
         save_cat_profiles(camera_id, cat_profiles)
+        with _frames_lock:
+            _frames.pop(camera_id, None)
+    print(f"[{name}] Stopped")
+
+
+# ── Keep the running cameras in step with the backend ─────────────────────────
+
+def sync_cameras(running: dict, cameras: list, start):
+    """
+    Start, restart and stop camera threads so they match the backend's list.
+    running: { camera_id: (thread, stop_event, name, source) }, updated in place.
+    """
+    wanted = {str(c['_id']): c for c in cameras}
+    for cid, (thread, stop, name, source) in list(running.items()):
+        cam = wanted.get(cid)
+        if cam and thread.is_alive() and (cam.get('name'), cam.get('source')) == (name, source):
+            continue
+        stop.set()
+        del running[cid]
+    for cid, cam in wanted.items():
+        if cid not in running:
+            stop = threading.Event()
+            running[cid] = (start(cam, stop), stop, cam.get('name'), cam.get('source'))
+
+
+def watch_cameras(backend_url: str, model_path: str, token: str):
+    def start(cam, stop):
+        thread = threading.Thread(target=run_camera, args=(cam, backend_url, model_path, token, stop),
+                                  daemon=True, name=f"cam-{cam['_id']}")
+        thread.start()
+        return thread
+
+    running: dict = {}
+    while True:
+        try:
+            r = requests.get(f"{backend_url}/api/cameras", headers=auth_headers(token), timeout=5)
+            if r.status_code == 401:
+                print("The backend no longer accepts this login. Stopping.")
+                os._exit(1)   # also ends the camera threads and the stream server
+            r.raise_for_status()
+            sync_cameras(running, r.json(), start)
+        except Exception as e:
+            print(f"[WARN] Could not update the camera list, trying again: {e}")
+        time.sleep(SYNC_SECONDS)
 
 
 # ── Entry point ───────────────────────────────────────────────────────────────
@@ -652,75 +718,36 @@ def main():
                         help="App username to fetch only that user's cameras")
     parser.add_argument("--password", default=os.getenv("DETECTOR_PASSWORD", ""),
                         help="App password for the given username")
-    parser.add_argument("--jwt", default="",
-                        help="Pre-generated JWT token — used by the backend auto-start on login")
+    parser.add_argument("--host", default="127.0.0.1",
+                        help="Who may reach the streams. They have no login, so keep this local: "
+                             "the backend checks access and passes the video on")
     args = parser.parse_args()
 
     if not _FLASK_AVAILABLE:
         print("Flask is required: pip install flask")
         return
 
-    # Authenticate — priority: --jwt > --username/--password > --token
-    headers = {}
-    if args.jwt:
-        headers["Authorization"] = f"Bearer {args.jwt}"
-        print("Using pre-generated JWT (auto-started by backend)")
-    elif args.username and args.password:
-        print(f"Logging in as {args.username} …")
+    # One account when a username is given, otherwise every user's cameras
+    token = args.token
+    if args.username and args.password:
         try:
             r = requests.post(f"{args.backend}/api/auth/login",
                               json={"identifier": args.username, "password": args.password},
                               timeout=5)
             r.raise_for_status()
-            jwt_token = r.json().get("token")
-            if not jwt_token:
-                print("Login failed: no token returned")
-                return
-            headers["Authorization"] = f"Bearer {jwt_token}"
-            print(f"Logged in — fetching cameras for {args.username} only")
+            token = r.json()["token"]
+            print(f"Logged in — watching the cameras of {args.username} only")
         except Exception as e:
             print(f"Login failed: {e}")
             return
-    elif args.token:
-        headers["x-detector-token"] = args.token
-        print("Using detector token (fetches all users' cameras)")
+    elif token:
+        print("Watching the cameras of all users")
     else:
-        print("No credentials provided. Use --username and --password to restrict to one account.")
+        print("No credentials provided. Use --username and --password, or set DETECTOR_TOKEN.")
         return
 
-    # Fetch cameras
-    print(f"Fetching cameras from {args.backend}/api/cameras …")
-    try:
-        r = requests.get(f"{args.backend}/api/cameras", headers=headers, timeout=5)
-        r.raise_for_status()
-        cameras = r.json()
-    except Exception as e:
-        print(f"Failed to fetch cameras: {e}")
-        return
-
-    if not cameras:
-        print("No cameras configured. Add cameras in the Cameras tab first.")
-        return
-
-    # Use JWT token for run_camera if logged in, else detector token
-    run_token = headers.get("Authorization", "").replace("Bearer ", "") or args.token
-
-    print(f"\nStarting {len(cameras)} camera(s):\n")
-    for cam in cameras:
-        t = threading.Thread(
-            target=run_camera,
-            args=(cam, args.backend, args.model, run_token),
-            daemon=True,
-            name=f"cam-{cam['_id']}",
-        )
-        t.start()
-        print(f"  📷 {cam['name']}  source={cam.get('source','0')}  "
-              f"→ http://localhost:{args.port}/stream/{cam['_id']}")
-
-    print(f"\nAll streams: http://localhost:{args.port}/streams")
-    print("Press Ctrl+C to stop.\n")
-
-    _stream_app.run(host='0.0.0.0', port=args.port, threaded=True, use_reloader=False)
+    threading.Thread(target=watch_cameras, args=(args.backend, args.model, token), daemon=True).start()
+    _stream_app.run(host=args.host, port=args.port, threaded=True, use_reloader=False)
 
 
 if __name__ == "__main__":

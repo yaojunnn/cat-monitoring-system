@@ -16,6 +16,9 @@
   ],
   "author": "",
   "license": "ISC",
+  "nodemonConfig": {
+    "ignore": ["cat_profiles_*.json", "backups/*", "clips/*", "test/*"]
+  },
   "dependencies": {
     "@anthropic-ai/sdk": "^0.30.0",
     "axios": "^1.5.0",

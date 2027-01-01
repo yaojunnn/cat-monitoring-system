@@ -213,8 +213,13 @@ def load_tflite_model(model_path: str):
         import tflite_runtime.interpreter as tflite  # type: ignore
         interp = tflite.Interpreter(model_path=model_path)
     except ImportError:
-        import tensorflow as tf
-        interp = tf.lite.Interpreter(model_path=model_path)
+        try:
+            # Newer name of tflite_runtime, used in the Docker image
+            from ai_edge_litert.interpreter import Interpreter  # type: ignore
+        except ImportError:
+            import tensorflow as tf
+            Interpreter = tf.lite.Interpreter
+        interp = Interpreter(model_path=model_path)
     interp.allocate_tensors()
     return interp
 
@@ -237,10 +242,19 @@ def classify_crop(interpreter, crop_bgr: np.ndarray) -> tuple:
 
 _YOLO_MODEL  = None
 _YOLO_AVAILABLE = False
+_YOLO_LOCK = threading.Lock()   # one model shared by every camera thread; it is not thread-safe
 CAT_CLASS_ID = 15   # COCO class 15 = "cat"
 
 def load_yolo():
     """Load YOLOv8n (downloads ~6 MB on first run). Returns True if successful."""
+    global _YOLO_MODEL, _YOLO_AVAILABLE
+    with _YOLO_LOCK:
+        if _YOLO_MODEL is None:
+            _load_yolo_model()
+    return _YOLO_AVAILABLE
+
+
+def _load_yolo_model():
     global _YOLO_MODEL, _YOLO_AVAILABLE
     try:
         from ultralytics import YOLO
@@ -251,7 +265,6 @@ def load_yolo():
         print("[WARN] ultralytics not installed — falling back to background subtraction.")
         print("       Install with: pip install ultralytics")
         _YOLO_AVAILABLE = False
-    return _YOLO_AVAILABLE
 
 
 def _iou(a, b) -> float:
@@ -283,7 +296,8 @@ def detect_cats_yolo(frame: np.ndarray, conf: float = 0.4) -> list:
     Returns list of (x, y, w, h). Ignores all non-cat detections.
     Applies NMS to remove duplicate detections (e.g. glass reflections).
     """
-    results = _YOLO_MODEL(frame, classes=[CAT_CLASS_ID], conf=0.20, verbose=False)
+    with _YOLO_LOCK:
+        results = _YOLO_MODEL(frame, classes=[CAT_CLASS_ID], conf=0.20, verbose=False)
     raw = []
     for r in results:
         for box in r.boxes:
@@ -435,7 +449,7 @@ class AlertManager:
 
         # Post alert to backend
         if self.backend_url and self.camera_id:
-            headers = {"Authorization": f"Bearer {self.token}"} if self.token else {}
+            headers = auth_headers(self.token)
             try:
                 requests.post(
                     f"{self.backend_url}/api/alerts",
@@ -472,6 +486,15 @@ class AlertManager:
 
 # ── Backend communication ─────────────────────────────────────────────────────
 
+def auth_headers(token: str) -> dict:
+    """A user's login token (JWT) goes in Authorization, the detector's shared secret in its own header."""
+    if not token:
+        return {}
+    if token.startswith("eyJ") and token.count(".") == 2:
+        return {"Authorization": f"Bearer {token}"}
+    return {"x-detector-token": token}
+
+
 def fetch_camera_mappings(backend_url: str, camera_id: str, token: str = "") -> dict:
     """
     Load trackId→catId mappings from the backend for this camera.
@@ -479,7 +502,7 @@ def fetch_camera_mappings(backend_url: str, camera_id: str, token: str = "") -> 
     """
     if not camera_id or not backend_url:
         return {}
-    headers = {"Authorization": f"Bearer {token}"} if token else {}
+    headers = auth_headers(token)
     try:
         r = requests.get(f"{backend_url}/api/cameras/{camera_id}/mappings",
                          headers=headers, timeout=5)
@@ -493,17 +516,17 @@ def fetch_camera_mappings(backend_url: str, camera_id: str, token: str = "") -> 
         return {}
 
 
-def fetch_cat_names(backend_url: str, cat_ids: list, token: str = "") -> dict:
+def fetch_cat_names(backend_url: str, camera_id: str, cat_ids: list, token: str = "") -> dict:
     """
-    Fetch cat names for a list of catIds.
+    Fetch the names of these cats, which belong to the camera's owner.
     Returns: { catId(str): name(str) }
     """
     if not backend_url or not cat_ids:
         return {}
-    headers = {"Authorization": f"Bearer {token}"} if token else {}
+    headers = auth_headers(token)
     names = {}
     try:
-        r = requests.get(f"{backend_url}/api/cats", headers=headers, timeout=5)
+        r = requests.get(f"{backend_url}/api/cameras/{camera_id}/cats", headers=headers, timeout=5)
         r.raise_for_status()
         for cat in r.json():
             cid = cat.get("_id", "")
@@ -519,7 +542,7 @@ def update_backend_mapping(backend_url: str, camera_id: str, track_id: int,
     """Update a single track→cat mapping on the backend so it persists across refreshes."""
     if not backend_url or not camera_id:
         return
-    headers = {"Authorization": f"Bearer {token}"} if token else {}
+    headers = auth_headers(token)
     try:
         requests.post(
             f"{backend_url}/api/cameras/{camera_id}/mappings",
@@ -539,7 +562,7 @@ def post_batch(backend_url: str, camera_id: str, detections: list,
     """
     if not backend_url or not camera_id or not detections:
         return
-    headers = {"Authorization": f"Bearer {token}"} if token else {}
+    headers = auth_headers(token)
     try:
         requests.post(
             f"{backend_url}/api/monitoring/batch",
@@ -575,7 +598,7 @@ def run(source, backend_url: str, camera_id: str, model_path: str,
 
     # Load camera→cat mappings (refresh every 5 min)
     cat_map: dict = fetch_camera_mappings(backend_url, camera_id, token)
-    cat_names: dict = fetch_cat_names(backend_url, list(cat_map.values()), token)
+    cat_names: dict = fetch_cat_names(backend_url, camera_id, list(cat_map.values()), token)
     print(f"Camera mappings loaded: {cat_map}")
 
     interpreter = None
@@ -602,7 +625,7 @@ def run(source, backend_url: str, camera_id: str, model_path: str,
         # Refresh camera mappings every 5 minutes
         if time.time() - last_mapping_refresh > 300:
             cat_map = fetch_camera_mappings(backend_url, camera_id, token)
-            cat_names = fetch_cat_names(backend_url, list(cat_map.values()), token)
+            cat_names = fetch_cat_names(backend_url, camera_id, list(cat_map.values()), token)
             last_mapping_refresh = time.time()
 
         # ── Cat detection ────────────────────────────────────────────────

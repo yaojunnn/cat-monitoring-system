@@ -116,6 +116,10 @@ jobs:
         run: |
           curl --fail --silent http://localhost:5000/health | tee /dev/stderr | grep -q '"db":"connected"'
           curl --fail --silent --output /dev/null http://localhost:3000
+      - name: Check the AI models load
+        run: >-
+          docker compose exec -T backend python -c
+          "import camera_manager as c; assert c.load_yolo(); c.load_tflite_model(c.MODEL_PATH)"
       - name: Show logs on failure
         if: failure()
         run: docker compose logs
